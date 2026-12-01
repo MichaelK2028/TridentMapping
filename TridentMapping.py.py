@@ -206,3 +206,30 @@ class TridentNavigator(Node):
             if color == 'red':
                 self.branch_red_from_intersection()
             elif color == 'blue':
+                self.branch_blue_from_intersection()
+            elif color == 'yellow':
+                self.branch_yellow_from_intersection()
+
+            self.rotate(self.TURN_180)
+            self.drive(self.stem_dist)
+            self.rotate(self.TURN_180)
+            self.publish_status('at_start')
+            self.get_logger().info(f'=== {color.upper()} TEST COMPLETE! Back at START. ===')
+        finally:
+            self.is_busy = False
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = TridentNavigator()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+            if __name__ == '__main__':
+    main()
