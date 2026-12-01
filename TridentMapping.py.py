@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import math
 import time
-import random
 import threading
 import rclpy
 from rclpy.node import Node
@@ -14,20 +13,24 @@ class TridentNavigator(Node):
     def __init__(self):
         super().__init__('trident_navigator')
 
-        # --- COURSE DIMENSIONS (in meters & radians) ---
+        # --- COURSE DIMENSIONS (in meters) ---
         self.stem_dist = 1.0          # Start to 4-way intersection
         self.straight_branch = 1.0    # Intersection straight to Red
         self.side_out_dist = 1.0      # Intersection left/right out to side lane
         self.side_up_dist = 1.0       # Side lane forward up to Blue/Yellow
-        self.turn_90 = math.pi / 2.0  # 1.5708 rad (90 degrees)
 
-        # Speeds
+        # --- EXPLICIT ROS 2 TURN ANGLES (Right-Hand Rule) ---
+        self.LEFT_90 = math.pi / 2.0    # +1.5708 rad = Counter-Clockwise (LEFT)
+        self.RIGHT_90 = -math.pi / 2.0  # -1.5708 rad = Clockwise (RIGHT)
+        self.TURN_180 = math.pi         # +3.1416 rad = 180-degree turnaround
+
+        # Speeds & Timers
         self.drive_speed = 0.20       # meters/sec
-        self.turn_speed = 0.50        # radians/sec
-        self.unload_wait_sec = 3.0    # Pause at drop-off zone
+        self.turn_speed = 0.45        # radians/sec
+        self.unload_wait_sec = 3.0    # Wait 3s AFTER turning around at drop-off
+        self.read_wait_sec = 2.0      # Pause 2s at intersection to "read" block
 
         self.is_busy = False
-        self.at_intersection = False  # Tracks whether robot is at Start or Center Intersection
 
         # Action clients
         self.drive_client = ActionClient(self, DriveDistance, '/drive_distance')
@@ -40,7 +43,7 @@ class TridentNavigator(Node):
         self.get_logger().info('Waiting for Create 3 movement action servers...')
         self.drive_client.wait_for_server()
         self.rotate_client.wait_for_server()
-        self.get_logger().info('Ready! Publish "blue", "red", "yellow", "all", or "reset" to /target_color.')
+        self.get_logger().info('Ready! Publish "all" (Red -> Blue -> Yellow -> Start) or "red"/"blue"/"yellow" to /target_color.')
 
     def color_callback(self, msg: String):
         cmd = msg.data.strip().lower()
@@ -48,44 +51,20 @@ class TridentNavigator(Node):
             self.get_logger().warn(f'Currently running a path. Ignoring "{cmd}".')
             return
 
-        if cmd == 'reset':
-            self.at_intersection = False
-            self.get_logger().info('Position reset to START box.')
-            return
-
-        if cmd in ['all', 'random', 'test']:
+        if cmd in ['all', 'run all', 'test']:
             self.is_busy = True
-            threading.Thread(target=self.run_all_random_thread, daemon=True).start()
+            threading.Thread(target=self.run_full_course_thread, daemon=True).start()
             return
 
-        if cmd not in ['blue', 'red', 'yellow']:
-            self.get_logger().warn(f'Unknown command "{cmd}". Expected: blue, red, yellow, all, or reset.')
+        if cmd in ['red', 'blue', 'yellow']:
+            self.is_busy = True
+            threading.Thread(target=self.run_single_from_start_thread, args=(cmd,), daemon=True).start()
             return
 
-        self.is_busy = True
-        threading.Thread(target=self.run_single_thread, args=(cmd,), daemon=True).start()
-
-    def run_single_thread(self, color: str):
-        try:
-            self.get_logger().info(f'Starting mission for {color.upper()} block...')
-            self.execute_mission(color)
-        finally:
-            self.is_busy = False
-
-    def run_all_random_thread(self):
-        try:
-            order = ['blue', 'red', 'yellow']
-            random.shuffle(order)
-            self.get_logger().info(f'=== RANDOM BLIND PATH TEST ORDER: {[c.upper() for c in order]} ===')
-            for i, color in enumerate(order, start=1):
-                self.get_logger().info(f'--- Step {i}/3: Running {color.upper()} ---')
-                self.execute_mission(color)
-                time.sleep(1.5)
-            self.get_logger().info('=== ALL 3 RANDOM PATHS COMPLETE! Robot is at center intersection facing forward. ===')
-        finally:
-            self.is_busy = False
+        self.get_logger().warn(f'Unknown command "{cmd}". Expected: all, red, blue, or yellow.')
 
     def drive(self, distance_m: float):
+        """Drive straight forward (+) or backward (-) in meters."""
         goal = DriveDistance.Goal()
         goal.distance = float(distance_m)
         goal.max_translation_speed = self.drive_speed
@@ -102,8 +81,10 @@ class TridentNavigator(Node):
 
         send_future.add_done_callback(on_goal_response)
         done_event.wait()
+        time.sleep(0.3)
 
     def rotate(self, angle_rad: float):
+        """Rotate in place: (+) = LEFT (CCW), (-) = RIGHT (CW)."""
         goal = RotateAngle.Goal()
         goal.angle = float(angle_rad)
         goal.max_rotation_speed = self.turn_speed
@@ -120,86 +101,108 @@ class TridentNavigator(Node):
 
         send_future.add_done_callback(on_goal_response)
         done_event.wait()
+        time.sleep(0.3)
 
     def publish_status(self, text: str):
         msg = String()
         msg.data = text
         self.status_pub.publish(msg)
 
-    def execute_mission(self, color: str):
-        # Drive from Start to Center Intersection ONLY if starting at Start
-        if not self.at_intersection:
+    # --- BRANCH ROUTINES (Start at Center Intersection Facing North, End at Center Intersection Facing North) ---
+
+    def branch_red_from_intersection(self):
+        self.get_logger().info('--- RED: Driving 1.0m forward to RED ---')
+        self.drive(self.straight_branch)          # Arrive at Red facing North
+
+        self.get_logger().info('At RED: Turning 180 first, THEN waiting 3s...')
+        self.rotate(self.TURN_180)                # Turn 180 to face South
+        self.publish_status('arrived_red')
+        time.sleep(self.unload_wait_sec)          # Wait 3s while turned around
+
+        self.get_logger().info('Returning to center intersection from RED...')
+        self.drive(self.straight_branch)          # Drive 1.0m forward (South) to intersection
+        self.rotate(self.TURN_180)                # Turn 180 to face North (original direction)
+        self.publish_status('at_intersection')
+
+    def branch_blue_from_intersection(self):
+        self.get_logger().info('--- BLUE: Left (+90) -> 1.0m Out -> Right (-90) -> 1.0m Up ---')
+        self.rotate(self.LEFT_90)                 # Face West (Left)
+        self.drive(self.side_out_dist)            # Drive 1.0m West
+        self.rotate(self.RIGHT_90)                # Face North (Forward)
+        self.drive(self.side_up_dist)             # Drive 1.0m North to Blue
+
+        self.get_logger().info('At BLUE: Turning 180 first, THEN waiting 3s...')
+        self.rotate(self.TURN_180)                # Turn 180 to face South
+        self.publish_status('arrived_blue')
+        time.sleep(self.unload_wait_sec)          # Wait 3s while turned around
+
+        self.get_logger().info('Returning to center intersection from BLUE...')
+        self.drive(self.side_up_dist)             # Drive 1.0m forward (South) to cross-lane
+        self.rotate(self.LEFT_90)                 # Facing South -> Left (+90) faces East (toward center)
+        self.drive(self.side_out_dist)            # Drive 1.0m forward (East) to center intersection
+        self.rotate(self.LEFT_90)                 # Facing East -> Left (+90) faces North (original direction)
+        self.publish_status('at_intersection')
+
+    def branch_yellow_from_intersection(self):
+        self.get_logger().info('--- YELLOW: Right (-90) -> 1.0m Out -> Left (+90) -> 1.0m Up ---')
+        self.rotate(self.RIGHT_90)                # Face East (Right)
+        self.drive(self.side_out_dist)            # Drive 1.0m East
+        self.rotate(self.LEFT_90)                 # Face North (Forward)
+        self.drive(self.side_up_dist)             # Drive 1.0m North to Yellow
+
+        self.get_logger().info('At YELLOW: Turning 180 first, THEN waiting 3s...')
+        self.rotate(self.TURN_180)                # Turn 180 to face South
+        self.publish_status('arrived_yellow')
+        time.sleep(self.unload_wait_sec)          # Wait 3s while turned around
+
+        self.get_logger().info('Returning to center intersection from YELLOW...')
+        self.drive(self.side_up_dist)             # Drive 1.0m forward (South) to cross-lane
+        self.rotate(self.RIGHT_90)                # Facing South -> Right (-90) faces West (toward center)
+        self.drive(self.side_out_dist)            # Drive 1.0m forward (West) to center intersection
+        self.rotate(self.RIGHT_90)                # Facing West -> Right (-90) faces North (original direction)
+        self.publish_status('at_intersection')
+
+    # --- FULL COURSE SEQUENCES ---
+
+    def run_full_course_thread(self):
+        try:
+            self.get_logger().info('=== STARTING FULL COURSE: RED -> BLUE -> YELLOW -> START ===')
+
+            # 1. Start -> Center Intersection
             self.get_logger().info('Driving 1.0m from Start to center intersection...')
             self.drive(self.stem_dist)
-            self.at_intersection = True
+            self.get_logger().info('At intersection: Pausing 2s to read 1st block (RED)...')
+            time.sleep(self.read_wait_sec)
 
-        if color == 'red':
-            self.get_logger().info('Heading straight 1.0m to RED...')
-            self.drive(self.straight_branch)
+            # 2. Red -> Center Intersection (facing North)
+            self.branch_red_from_intersection()
+            self.get_logger().info('At intersection: Pausing 2s to read 2nd block (BLUE)...')
+            time.sleep(self.read_wait_sec)
 
-            self.publish_status('arrived_red')
-            self.get_logger().info('Arrived at RED! Waiting 3s...')
-            time.sleep(self.unload_wait_sec)
+            # 3. Blue -> Center Intersection (facing North)
+            self.branch_blue_from_intersection()
+            self.get_logger().info('At intersection: Pausing 2s to read 3rd block (YELLOW)...')
+            time.sleep(self.read_wait_sec)
 
-            # Return to center intersection facing forward
-            self.get_logger().info('Returning to center intersection from RED...')
-            self.rotate(math.pi)                  # 180 turn (face south)
-            self.drive(self.straight_branch)      # Drive 1.0m back to intersection
-            self.rotate(math.pi)                  # 180 turn (face north/forward)
+            # 4. Yellow -> Center Intersection (facing North)
+            self.branch_yellow_from_intersection()
 
-        elif color == 'blue':
-            self.get_logger().info('Turning left and driving to BLUE...')
-            self.rotate(self.turn_90)             # Face left (west)
-            self.drive(self.side_out_dist)        # Drive 1.0m out
-            self.rotate(-self.turn_90)            # Face forward (north)
-            self.drive(self.side_up_dist)         # Drive 1.0m up to Blue
+            # 5. Center Intersection -> Start (facing North)
+            self.get_logger().info('All 3 blocks delivered! Returning to START...')
+            self.rotate(self.TURN_180)            # Turn 180 to face South (toward Start)
+            self.drive(self.stem_dist)            # Drive 1.0m forward onto Start
+            self.rotate(self.TURN_180)            # Turn 180 to face North (original start heading)
+            self.publish_status('at_start')
+            self.get_logger().info('=== FULL COURSE COMPLETE! Back at START facing forward. ===')
+        finally:
+            self.is_busy = False
 
-            self.publish_status('arrived_blue')
-            self.get_logger().info('Arrived at BLUE! Waiting 3s...')
-            time.sleep(self.unload_wait_sec)
+    def run_single_from_start_thread(self, color: str):
+        try:
+            self.get_logger().info(f'=== SINGLE TEST ({color.upper()}): Start -> Intersection -> {color.upper()} -> Start ===')
+            self.drive(self.stem_dist)
+            time.sleep(self.read_wait_sec)
 
-            # Return to center intersection facing forward
-            self.get_logger().info('Returning to center intersection from BLUE...')
-            self.rotate(math.pi)                  # 180 turn (face south)
-            self.drive(self.side_up_dist)         # Drive 1.0m down to cross-lane
-            self.rotate(self.turn_90)             # Left turn (+90) to face center (east)
-            self.drive(self.side_out_dist)        # Drive 1.0m back to center intersection
-            self.rotate(self.turn_90)             # Left turn (+90) to face forward (north)
-
-        elif color == 'yellow':
-            self.get_logger().info('Turning right and driving to YELLOW...')
-            self.rotate(-self.turn_90)            # Face right (east)
-            self.drive(self.side_out_dist)        # Drive 1.0m out
-            self.rotate(self.turn_90)             # Face forward (north)
-            self.drive(self.side_up_dist)         # Drive 1.0m up to Yellow
-
-            self.publish_status('arrived_yellow')
-            self.get_logger().info('Arrived at YELLOW! Waiting 3s...')
-            time.sleep(self.unload_wait_sec)
-
-            # Return to center intersection facing forward
-            self.get_logger().info('Returning to center intersection from YELLOW...')
-            self.rotate(math.pi)                  # 180 turn (face south)
-            self.drive(self.side_up_dist)         # Drive 1.0m down to cross-lane
-            self.rotate(-self.turn_90)            # Right turn (-90) to face center (west)
-            self.drive(self.side_out_dist)        # Drive 1.0m back to center intersection
-            self.rotate(-self.turn_90)            # Right turn (-90) to face forward (north)
-
-        self.publish_status('at_intersection')
-        self.get_logger().info('At center intersection facing forward!')
-
-
-def main(args=None):
-    rclpy.init(args=args)
-    node = TridentNavigator()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.destroy_node()
-        rclpy.shutdown()
-
-
-if __name__ == '__main__':
-    main()
+            if color == 'red':
+                self.branch_red_from_intersection()
+            elif color == 'blue':
