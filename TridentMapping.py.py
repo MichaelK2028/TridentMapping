@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import math
 import time
+import random
 import threading
 import rclpy
 from rclpy.node import Node
@@ -26,6 +27,7 @@ class TridentNavigator(Node):
         self.unload_wait_sec = 3.0    # Pause at drop-off zone
 
         self.is_busy = False
+        self.at_intersection = False  # Tracks whether robot is at Start or Center Intersection
 
         # Action clients
         self.drive_client = ActionClient(self, DriveDistance, '/drive_distance')
@@ -38,24 +40,48 @@ class TridentNavigator(Node):
         self.get_logger().info('Waiting for Create 3 movement action servers...')
         self.drive_client.wait_for_server()
         self.rotate_client.wait_for_server()
-        self.get_logger().info('Ready! Publish "blue", "red", or "yellow" to /target_color.')
+        self.get_logger().info('Ready! Publish "blue", "red", "yellow", "all", or "reset" to /target_color.')
 
     def color_callback(self, msg: String):
-        color = msg.data.strip().lower()
+        cmd = msg.data.strip().lower()
         if self.is_busy:
-            self.get_logger().warn(f'Currently running a path. Ignoring "{color}".')
+            self.get_logger().warn(f'Currently running a path. Ignoring "{cmd}".')
             return
-        if color not in ['blue', 'red', 'yellow']:
-            self.get_logger().warn(f'Unknown color "{color}". Expected: blue, red, or yellow.')
+
+        if cmd == 'reset':
+            self.at_intersection = False
+            self.get_logger().info('Position reset to START box.')
+            return
+
+        if cmd in ['all', 'random', 'test']:
+            self.is_busy = True
+            threading.Thread(target=self.run_all_random_thread, daemon=True).start()
+            return
+
+        if cmd not in ['blue', 'red', 'yellow']:
+            self.get_logger().warn(f'Unknown command "{cmd}". Expected: blue, red, yellow, all, or reset.')
             return
 
         self.is_busy = True
-        threading.Thread(target=self.run_mission_thread, args=(color,), daemon=True).start()
+        threading.Thread(target=self.run_single_thread, args=(cmd,), daemon=True).start()
 
-    def run_mission_thread(self, color: str):
+    def run_single_thread(self, color: str):
         try:
             self.get_logger().info(f'Starting mission for {color.upper()} block...')
             self.execute_mission(color)
+        finally:
+            self.is_busy = False
+
+    def run_all_random_thread(self):
+        try:
+            order = ['blue', 'red', 'yellow']
+            random.shuffle(order)
+            self.get_logger().info(f'=== RANDOM BLIND PATH TEST ORDER: {[c.upper() for c in order]} ===')
+            for i, color in enumerate(order, start=1):
+                self.get_logger().info(f'--- Step {i}/3: Running {color.upper()} ---')
+                self.execute_mission(color)
+                time.sleep(1.5)
+            self.get_logger().info('=== ALL 3 RANDOM PATHS COMPLETE! Robot is at center intersection facing forward. ===')
         finally:
             self.is_busy = False
 
@@ -101,10 +127,15 @@ class TridentNavigator(Node):
         self.status_pub.publish(msg)
 
     def execute_mission(self, color: str):
+        # Drive from Start to Center Intersection ONLY if starting at Start
+        if not self.at_intersection:
+            self.get_logger().info('Driving 1.0m from Start to center intersection...')
+            self.drive(self.stem_dist)
+            self.at_intersection = True
+
         if color == 'red':
-            # Continuous 2.0m straight shot from Start to Red
-            self.get_logger().info('Driving straight 2.0m to RED...')
-            self.drive(self.stem_dist + self.straight_branch)
+            self.get_logger().info('Heading straight 1.0m to RED...')
+            self.drive(self.straight_branch)
 
             self.publish_status('arrived_red')
             self.get_logger().info('Arrived at RED! Waiting 3s...')
@@ -112,17 +143,15 @@ class TridentNavigator(Node):
 
             # Return to center intersection facing forward
             self.get_logger().info('Returning to center intersection from RED...')
-            self.rotate(math.pi)                  # Face south
+            self.rotate(math.pi)                  # 180 turn (face south)
             self.drive(self.straight_branch)      # Drive 1.0m back to intersection
-            self.rotate(math.pi)                  # Turn 180 to face forward (north)
+            self.rotate(math.pi)                  # 180 turn (face north/forward)
 
         elif color == 'blue':
-            self.get_logger().info('Driving 1.0m to intersection...')
-            self.drive(self.stem_dist)
             self.get_logger().info('Turning left and driving to BLUE...')
-            self.rotate(self.turn_90)             # Face west (left)
+            self.rotate(self.turn_90)             # Face left (west)
             self.drive(self.side_out_dist)        # Drive 1.0m out
-            self.rotate(-self.turn_90)            # Face north (forward)
+            self.rotate(-self.turn_90)            # Face forward (north)
             self.drive(self.side_up_dist)         # Drive 1.0m up to Blue
 
             self.publish_status('arrived_blue')
@@ -131,19 +160,17 @@ class TridentNavigator(Node):
 
             # Return to center intersection facing forward
             self.get_logger().info('Returning to center intersection from BLUE...')
-            self.rotate(math.pi)                  # Face south
+            self.rotate(math.pi)                  # 180 turn (face south)
             self.drive(self.side_up_dist)         # Drive 1.0m down to cross-lane
-            self.rotate(self.turn_90)             # Turn left (+90) to face east (toward center)
+            self.rotate(self.turn_90)             # Left turn (+90) to face center (east)
             self.drive(self.side_out_dist)        # Drive 1.0m back to center intersection
-            self.rotate(self.turn_90)             # Turn left (+90) to face forward (north)
+            self.rotate(self.turn_90)             # Left turn (+90) to face forward (north)
 
         elif color == 'yellow':
-            self.get_logger().info('Driving 1.0m to intersection...')
-            self.drive(self.stem_dist)
             self.get_logger().info('Turning right and driving to YELLOW...')
-            self.rotate(-self.turn_90)            # Face east (right)
+            self.rotate(-self.turn_90)            # Face right (east)
             self.drive(self.side_out_dist)        # Drive 1.0m out
-            self.rotate(self.turn_90)             # Face north (forward)
+            self.rotate(self.turn_90)             # Face forward (north)
             self.drive(self.side_up_dist)         # Drive 1.0m up to Yellow
 
             self.publish_status('arrived_yellow')
@@ -152,14 +179,14 @@ class TridentNavigator(Node):
 
             # Return to center intersection facing forward
             self.get_logger().info('Returning to center intersection from YELLOW...')
-            self.rotate(math.pi)                  # Face south
+            self.rotate(math.pi)                  # 180 turn (face south)
             self.drive(self.side_up_dist)         # Drive 1.0m down to cross-lane
-            self.rotate(-self.turn_90)            # Turn right (-90) to face west (toward center)
+            self.rotate(-self.turn_90)            # Right turn (-90) to face center (west)
             self.drive(self.side_out_dist)        # Drive 1.0m back to center intersection
-            self.rotate(-self.turn_90)            # Turn right (-90) to face forward (north)
+            self.rotate(-self.turn_90)            # Right turn (-90) to face forward (north)
 
         self.publish_status('at_intersection')
-        self.get_logger().info('At center intersection facing forward! Ready for next block.')
+        self.get_logger().info('At center intersection facing forward!')
 
 
 def main(args=None):
